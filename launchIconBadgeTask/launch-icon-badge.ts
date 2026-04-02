@@ -1,7 +1,8 @@
-import task = require('azure-pipelines-task-lib/task');
-import fs = require('fs');
-import PImage = require('pureimage');
-import path = require('path');
+import fg = require('fast-glob');
+import fs = require('node:fs');
+import path = require('node:path');
+
+const PImage: any = require('pureimage');
 
 class IconOptions {
     color: string;
@@ -26,88 +27,102 @@ enum BannerVersionNamePosition {
 
 async function run() {
     try {
-        let contents: string[] = task.getDelimitedInput('contents', '\n', true);
+        let contents = getRequiredInput('INPUT_Contents')
+            .split(/\r?\n/)
+            .map((pattern) => pattern.trim())
+            .filter((pattern) => pattern.length > 0);
 
-        let sourceFolder: string = task.getPathInput('sourceFolder', false, true);
-        // This part of code is from the copy folder task. More info here: https://github.com/microsoft/azure-pipelines-tasks/tree/master/Tasks/CopyFilesV2
-        // normalize the source folder path. this is important for later in order to accurately
-        // determine the relative path of each found file (substring using sourceFolder.length).
-        sourceFolder = path.normalize(sourceFolder);
-        let allPaths: string[] = task.find(sourceFolder); // default find options (follow sym links)
-        let sourceFolderPattern = sourceFolder.replace('[', '[[]'); // directories can have [] in them, and they have special meanings as a pattern, so escape them
-        let matchedPaths: string[] = task.match(allPaths, contents, sourceFolderPattern); // default match options
-        let matchedFiles: string[] = matchedPaths.filter((itemPath: string) => !task.stats(itemPath).isDirectory()); // filter-out directories
-        // copy the files to the target folder
+        let sourceFolder = path.resolve(getRequiredInput('INPUT_SourceFolder'));
+        let matchedFiles = await fg(contents, {
+            cwd: sourceFolder,
+            absolute: true,
+            onlyFiles: true,
+        });
 
-        if (matchedFiles != null) {
-            let bannerVersionNamePosition = task.getInput('bannerVersionNamePosition', true);
-            let bannerVersionNumberPosition = task.getInput('bannerVersionNumberPosition', false);
+        let bannerVersionNamePosition = getRequiredInput('INPUT_BannerVersionNamePosition');
+        let bannerVersionNumberPosition = getInput('INPUT_BannerVersionNumberPosition', 'none');
 
-            let bannerVersionNameColor = task.getInput('bannerVersionNameColor');
-            let bannerVersionNameTextColor = task.getInput('bannerVersionNameTextColor');
-            let bannerVersionNameText = task.getInput('bannerVersionNameText');
+        let bannerVersionNameColor = getInput('INPUT_BannerVersionNameColor', '#C5000D');
+        let bannerVersionNameTextColor = getInput('INPUT_BannerVersionNameTextColor', '#FFFFFF');
+        let bannerVersionNameText = getInput('INPUT_BannerVersionNameText', '');
 
-            let bannerVersionNumberColor = task.getInput('bannerVersionNumberColor');
-            let bannerVersionNumberTextColor = task.getInput('bannerVersionNumberTextColor');
-            let bannerVersionNumberText = task.getInput('bannerVersionNumberText');
+        let bannerVersionNumberColor = getInput('INPUT_BannerVersionNumberColor', '#34424F');
+        let bannerVersionNumberTextColor = getInput('INPUT_BannerVersionNumberTextColor', '#FFFFFF');
+        let bannerVersionNumberText = getInput('INPUT_BannerVersionNumberText', '');
 
-            let iconHeaderOptions = new IconOptions(bannerVersionNumberColor, bannerVersionNumberTextColor, bannerVersionNumberText);
-            let iconHeadbannerOptions = new IconOptions(bannerVersionNameColor, bannerVersionNameTextColor, bannerVersionNameText);
+        let iconHeaderOptions = new IconOptions(bannerVersionNumberColor, bannerVersionNumberTextColor, bannerVersionNumberText);
+        let iconHeadbannerOptions = new IconOptions(bannerVersionNameColor, bannerVersionNameTextColor, bannerVersionNameText);
 
-            let font = PImage.registerFont(path.join(__dirname, 'font/Roboto-Bold.ttf'), { family: 'Roboto Bold' });
+        let font = PImage.registerFont(path.join(__dirname, 'font/Roboto-Bold.ttf'), { family: 'Roboto Bold' });
 
-            await font.load(async () => {
-                for (let index = 0; index < matchedFiles.length; index++) {
-                    await generate(matchedFiles[index], bannerVersionNamePosition, bannerVersionNumberPosition, iconHeaderOptions, iconHeadbannerOptions);
-                }
-            });
+        await new Promise<void>((resolve, reject) => {
+            try {
+                font.load(() => resolve());
+            } catch (err) {
+                reject(err);
+            }
+        });
+
+        for (let index = 0; index < matchedFiles.length; index++) {
+            await generate(matchedFiles[index], bannerVersionNamePosition, bannerVersionNumberPosition, iconHeaderOptions, iconHeadbannerOptions);
         }
 
-        task.setResult(task.TaskResult.Succeeded, "Banners generation succeeded");
+        console.log('Banners generation succeeded');
     }
     catch (err) {
-        console.log(err);
-        task.setResult(task.TaskResult.Failed, err);
+        console.error(err);
+        process.exitCode = 1;
     }
+}
+
+function getRequiredInput(name: string): string {
+    let value = process.env[name]?.trim();
+
+    if (!value) {
+        throw new Error(`Missing required environment variable: ${name}`);
+    }
+
+    return value;
+}
+
+function getInput(name: string, defaultValue: string): string {
+    return process.env[name]?.trim() || defaultValue;
 }
 
 async function generate(imagePath: string, headerBannerPosition: string, headerPosition: string, iconHeaderOptions: IconOptions,
     iconHeadbannerOptions: IconOptions) {
-    PImage.decodePNGFromStream(fs.createReadStream(imagePath)).then((img) => {
-        let ctx = img.getContext('2d');
-        let x = img.height;
-        let y = img.width;
+    let img: any = await PImage.decodePNGFromStream(fs.createReadStream(imagePath));
+    let ctx = img.getContext('2d');
+    let x = img.height;
+    let y = img.width;
 
-        switch (headerBannerPosition) {
-            case 'bottomRight':
-                drawHeadbannerRight(ctx, x, y, iconHeadbannerOptions.color, false);
-                drawText(ctx, x, y, iconHeadbannerOptions.text, iconHeadbannerOptions.textColor, BannerVersionNamePosition.BottomRight);
-                break;
-            case 'bottomLeft':
-                drawHeadbannerLeft(ctx, x, y, iconHeadbannerOptions.color, false);
-                drawText(ctx, x, y, iconHeadbannerOptions.text, iconHeadbannerOptions.textColor, BannerVersionNamePosition.BottomLeft);
-                break;
-            case 'topLeft':
-                drawHeadbannerLeft(ctx, x, y, iconHeadbannerOptions.color, true);
-                drawText(ctx, x, y, iconHeadbannerOptions.text, iconHeadbannerOptions.textColor, BannerVersionNamePosition.TopLeft);
-                break;
-            case 'topRight':
-                drawHeadbannerRight(ctx, x, y, iconHeadbannerOptions.color, true);
-                drawText(ctx, x, y, iconHeadbannerOptions.text, iconHeadbannerOptions.textColor, BannerVersionNamePosition.TopRight);
-                break;
-            default:
-                // None
-                break;
-        }
+    switch (headerBannerPosition) {
+        case 'bottomRight':
+            drawHeadbannerRight(ctx, x, y, iconHeadbannerOptions.color, false);
+            drawText(ctx, x, y, iconHeadbannerOptions.text, iconHeadbannerOptions.textColor, BannerVersionNamePosition.BottomRight);
+            break;
+        case 'bottomLeft':
+            drawHeadbannerLeft(ctx, x, y, iconHeadbannerOptions.color, false);
+            drawText(ctx, x, y, iconHeadbannerOptions.text, iconHeadbannerOptions.textColor, BannerVersionNamePosition.BottomLeft);
+            break;
+        case 'topLeft':
+            drawHeadbannerLeft(ctx, x, y, iconHeadbannerOptions.color, true);
+            drawText(ctx, x, y, iconHeadbannerOptions.text, iconHeadbannerOptions.textColor, BannerVersionNamePosition.TopLeft);
+            break;
+        case 'topRight':
+            drawHeadbannerRight(ctx, x, y, iconHeadbannerOptions.color, true);
+            drawText(ctx, x, y, iconHeadbannerOptions.text, iconHeadbannerOptions.textColor, BannerVersionNamePosition.TopRight);
+            break;
+        default:
+            break;
+    }
 
-        if (headerPosition != 'none') {
-            drawVersionheader(ctx, x, y, headerPosition, iconHeaderOptions);
-        }
+    if (headerPosition != 'none') {
+        drawVersionheader(ctx, x, y, headerPosition, iconHeaderOptions);
+    }
 
-        PImage.encodePNGToStream(img, fs.createWriteStream(imagePath)).then(() => {
-            console.log("Edition succeeded for:" + imagePath);
-        });
-    });
+    await PImage.encodePNGToStream(img, fs.createWriteStream(imagePath));
+    console.log('Edition succeeded for:' + imagePath);
 }
 
 /// Draw version number banner on top or bottom of the icon.
